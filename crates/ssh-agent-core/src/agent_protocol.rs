@@ -191,7 +191,7 @@ impl SSHKeyFormat {
         let mut w = SSHWriter::new();
         w.string(Self::ECDSA_P256);
         w.string("nistp256");
-        w.string(key.to_encoded_point(false).as_bytes());
+        w.string(key.to_sec1_point(false).as_bytes());
         w.into_data()
     }
 
