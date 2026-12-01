@@ -37,11 +37,15 @@ rm -rf "$WORK"
 mkdir -p "$WORK" "$DIST"
 
 # --- Build both architectures -------------------------------------------------------------
+# In one cargo run, so the two targets share its job queue: one compiles while the other waits
+# on a slow crate or a link, instead of each leaving cores idle in turn.
 export MACOSX_DEPLOYMENT_TARGET=$MIN_MACOS
+TARGET_FLAGS=()
 for target in "${TARGETS[@]}"; do
   if command -v rustup >/dev/null; then rustup target add "$target" >/dev/null; fi
-  cargo build --release --locked --target "$target" -p glasshouse -p glasshouse-agent
+  TARGET_FLAGS+=(--target "$target")
 done
+cargo build --release --locked "${TARGET_FLAGS[@]}" -p glasshouse -p glasshouse-agent
 
 # --- Bundle -------------------------------------------------------------------------------
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
