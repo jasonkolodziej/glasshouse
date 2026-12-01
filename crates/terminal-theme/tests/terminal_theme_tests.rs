@@ -222,6 +222,23 @@ mod tests {
 
     // MARK: YAML format
 
+    /// Plain scalars in string fields keep their text through a load and save, as they did
+    /// before the YAML parser changed.
+    #[test]
+    fn plain_scalar_metadata_should_survive_a_load_and_save() {
+        let text = "name: On\nauthor: 00123\nsource: 1e-100\ncolors:\n  background: \"#101010\"\n  foreground: \"#f0f0f0\"\n";
+        let theme = ThemeStore::theme_from_yaml(text, "plain").expect("theme");
+        assert_eq!(theme.name, "On");
+        assert_eq!(theme.author.as_deref(), Some("00123"));
+        assert_eq!(theme.source.as_deref(), Some("1e-100"));
+        let saved = ThemeStore::theme_from_yaml(&ThemeStore::yaml(&theme).expect("yaml"), "plain")
+            .expect("saved theme");
+        assert_eq!(
+            (saved.name, saved.author, saved.source),
+            (theme.name, theme.author, theme.source)
+        );
+    }
+
     #[test]
     fn a_minimal_theme_gets_defaults() {
         let theme =

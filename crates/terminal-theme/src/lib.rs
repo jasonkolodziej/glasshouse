@@ -10,6 +10,7 @@ mod theme_color;
 mod theme_importer;
 mod theme_store;
 mod yaml;
+mod yaml_value;
 
 pub use appearance_config::{AppearanceConfig, ResolvedAppearance, ThemeChoice};
 pub use terminal_theme::{

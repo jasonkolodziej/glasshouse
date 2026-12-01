@@ -1,7 +1,7 @@
 //! Reading and writing the YAML of themes and `appearance.yaml`, with the same keys, order and error reporting as
 //! the Swift app's Codable types.
 
-use serde_yaml_ng::{Mapping, Value};
+use crate::yaml_value::{Mapping, Value};
 
 use crate::terminal_theme::swift_number;
 use crate::{
@@ -210,8 +210,20 @@ fn theme_choice(value: &Value, path: String) -> Decoded<ThemeChoice> {
     })
 }
 
+/// Parses a document with the scalar rules of `serde_yaml`, which earlier Glasshouse versions
+/// read these files with, so a theme reads the same after the switch:
+///
+/// - only `true`/`false` are booleans (YAML 1.2): `name: On` stays the string `On`, and
+///   [`boolean`] still accepts the YAML 1.1 spellings where a boolean is expected;
+/// - `00123` and `1_000` stay strings, keeping their digits;
+/// - `.inf` and `.nan` are numbers rather than errors.
 fn parse(text: &str) -> Decoded<Value> {
-    serde_yaml_ng::from_str(text).map_err(|_| DecodeError::Corrupt)
+    let mut options = serde_saphyr::Options::default();
+    options.strict_booleans = true;
+    options.leading_zero_numbers_as_strings = true;
+    options.underscored_numbers_as_strings = true;
+    options.non_finite_float_policy = serde_saphyr::NonFiniteFloatPolicy::PassThrough;
+    serde_saphyr::from_str_with_options(text, options).map_err(|_| DecodeError::Corrupt)
 }
 
 /// Decodes a theme (not validated, `id` left empty), in the order Swift's decoder reads the keys.
@@ -267,7 +279,7 @@ pub(crate) fn plain_number(number: f64) -> String {
 
 /// A string scalar: plain when YAML reads it back as the same string, otherwise double-quoted.
 fn scalar(text: &str) -> String {
-    if let Ok(emitted) = serde_yaml_ng::to_string(text) {
+    if let Ok(emitted) = serde_saphyr::to_string(&text) {
         let emitted = emitted.strip_suffix('\n').unwrap_or(&emitted);
         if emitted == text {
             return text.to_owned();
@@ -439,4 +451,92 @@ pub(crate) fn encode_config(config: &AppearanceConfig) -> String {
         entries.push(Entry::Value("rail-icon-size", plain_number(size)));
     }
     render(&entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Hand-written plain scalars in string fields read as written, as they did with
+    /// `serde_yaml`: not as YAML 1.1 booleans, not stripped of leading zeros, and numbers in
+    /// their short form.
+    #[test]
+    fn plain_scalars_in_string_fields_should_keep_their_text() {
+        for (written, expected) in [
+            ("On", "On"),
+            ("yes", "yes"),
+            ("off", "off"),
+            ("00123", "00123"),
+            ("1_000", "1_000"),
+            ("1e-100", "1e-100"),
+            ("1e3", "1000.0"),
+            ("14", "14"),
+            ("true", "true"),
+        ] {
+            let document = parse(&format!("key: {written}\n")).expect("valid YAML");
+            let read = Keyed::root(&document)
+                .and_then(|c| c.required("key", string))
+                .unwrap_or_else(|_| panic!("{written:?} didn't read"));
+            assert_eq!(read, expected, "written as {written:?}");
+        }
+    }
+
+    #[test]
+    fn yaml_1_1_booleans_should_still_set_boolean_fields() {
+        for (written, expected) in [("on", true), ("Yes", true), ("off", false), ("NO", false)] {
+            let document = parse(&format!("key: {written}\n")).expect("valid YAML");
+            let read = Keyed::root(&document)
+                .and_then(|c| c.required("key", boolean))
+                .unwrap_or_else(|_| panic!("{written:?} didn't read"));
+            assert_eq!(read, expected, "written as {written:?}");
+        }
+    }
+
+    /// Whatever `scalar` writes reads back as the same string, plain or quoted.
+    #[test]
+    fn scalars_should_read_back_unchanged() {
+        for text in [
+            "Tokyo Night",
+            "",
+            "yes",
+            "no",
+            "on",
+            "true",
+            "null",
+            "~",
+            "123",
+            "0x1F",
+            "1e3",
+            ".inf",
+            "#comment",
+            "a: b",
+            "- item",
+            " leading",
+            "trailing ",
+            "it's",
+            "say \"hi\"",
+            "back\\slash",
+            "two\nlines",
+            "tab\there",
+            "[x]",
+            "{x}",
+            "&anchor",
+            "*alias",
+            "!tag",
+            "%directive",
+            "@at",
+            "`tick",
+            "Menlo",
+            "SF Mono",
+            "Rosé Pine",
+            "日本語",
+        ] {
+            let written = scalar(text);
+            let document = parse(&format!("key: {written}\n")).expect("valid YAML");
+            let read = Keyed::root(&document)
+                .and_then(|c| c.required("key", string))
+                .unwrap_or_else(|_| panic!("{written:?} didn't read back"));
+            assert_eq!(read, text, "written as {written:?}");
+        }
+    }
 }
