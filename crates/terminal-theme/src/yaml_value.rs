@@ -45,8 +45,8 @@ impl Number {
     }
 }
 
-/// As YAML writes numbers: floats keep a fractional part (`14.0`), and the specials are
-/// `.inf`, `-.inf` and `.nan`.
+/// As `serde_yaml` wrote numbers: floats in their shortest form that keeps a fractional part or
+/// an exponent (`14.0`, `0.25`, `1e-100`), and the specials as `.inf`, `-.inf` and `.nan`.
 impl fmt::Display for Number {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
@@ -56,8 +56,9 @@ impl fmt::Display for Number {
             Number::Float(n) if n.is_infinite() => {
                 f.write_str(if n > 0.0 { ".inf" } else { "-.inf" })
             }
-            Number::Float(n) if n == n.trunc() && n.abs() < 1e16 => write!(f, "{n:.1}"),
-            Number::Float(n) => write!(f, "{n}"),
+            // Debug is Rust's shortest round-trip form, which never drops to fixed-point
+            // expansions like Display does (`1e-100`, not a hundred zeros).
+            Number::Float(n) => write!(f, "{n:?}"),
         }
     }
 }
@@ -193,6 +194,8 @@ mod tests {
         assert_eq!(Number::Int(14).to_string(), "14");
         assert_eq!(Number::Float(14.0).to_string(), "14.0");
         assert_eq!(Number::Float(0.25).to_string(), "0.25");
+        assert_eq!(Number::Float(1e-100).to_string(), "1e-100");
+        assert_eq!(Number::Float(1e20).to_string(), "1e20");
         assert_eq!(Number::Float(f64::INFINITY).to_string(), ".inf");
     }
 }
