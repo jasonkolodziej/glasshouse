@@ -659,9 +659,7 @@ impl ReaderState {
             if let Some(deadline) = self.processor.sync_timeout().sync_timeout()
                 && !self.wait_readable(deadline)
             {
-                self.processor.stop_sync(&mut *lock(&self.term));
-                self.outbox.emit(EngineEvent::OutputActivity);
-                self.outbox.wake();
+                self.end_sync();
                 continue;
             }
             match reader.read(&mut buf) {
@@ -681,6 +679,18 @@ impl ReaderState {
             }
         });
         self.outbox.emit(EngineEvent::Exited { code });
+        self.outbox.wake();
+    }
+
+    /// Ends a synchronized update that timed out: applies the output it held back and answers
+    /// the queries in it (a program may be waiting on `ESC[6n` sent inside the update).
+    fn end_sync(&mut self) {
+        {
+            let mut term = lock(&self.term);
+            self.processor.stop_sync(&mut *term);
+            self.write_replies(&term);
+        }
+        self.outbox.emit(EngineEvent::OutputActivity);
         self.outbox.wake();
     }
 
@@ -791,6 +801,27 @@ mod tests {
         let colour = out.find("\x1b]10;rgb:").expect("a colour answer");
         let attributes = out.find("\x1b[?").expect("a device attributes answer");
         assert!(colour < attributes, "answered out of order: {out:?}");
+    }
+
+    /// A synchronized update (DECSET 2026) holds its output back; when it times out, the
+    /// queries inside it still get their answers, without waiting for more output.
+    #[test]
+    fn a_query_inside_a_timed_out_synchronized_update_should_be_answered() {
+        let (engine, rx) = engine();
+        let mut reader = ReaderState {
+            term: Arc::clone(&engine.term),
+            outbox: Arc::clone(&engine.outbox),
+            processor: ansi::Processor::new(),
+            scanner: OscScanner::new(),
+            master_fd: None,
+        };
+        reader.process(b"\x1b[?2026h\x1b]11;?\x07\x1b[6n");
+        assert_eq!(answers(&rx), "", "held back until the update ends");
+        reader.end_sync();
+        let out = answers(&rx);
+        let colour = out.find("\x1b]11;rgb:").expect("a colour answer");
+        let cursor = out.find("\x1b[1;1R").expect("a cursor position answer");
+        assert!(colour < cursor, "answered out of order: {out:?}");
     }
 
     #[test]
