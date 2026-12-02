@@ -70,7 +70,15 @@ impl Dimensions for GridSize {
     }
 }
 
-type ColorRequest = (usize, Arc<dyn Fn(Rgb) -> String + Sync + Send + 'static>);
+type ColorFormat = Arc<dyn Fn(Rgb) -> String + Sync + Send + 'static>;
+
+/// An answer to a query in the output (cursor position, device attributes, text area size, a
+/// colour), waiting to be written back to the program.
+enum Reply {
+    Bytes(Vec<u8>),
+    /// OSC 4/10/11/12: answered with the terminal's colours, which the listener can't read.
+    Color(usize, ColorFormat),
+}
 
 /// State shared by the engine handle, the emulator's event listener and the I/O threads.
 /// Lock order: `term` before any lock in here.
@@ -80,7 +88,12 @@ struct Outbox {
     appearance: RwLock<TerminalAppearance>,
     size: Mutex<GridSize>,
     waker: Mutex<Option<Waker>>,
-    color_requests: Mutex<Vec<ColorRequest>>,
+    /// Answers queued in the order their queries arrived, written together after each chunk.
+    ///
+    /// Order matters: programs that ask for a colour (OSC 11) follow it with a query every
+    /// terminal answers (`ESC[6n` or `ESC[c`) and stop reading at that answer. A colour answered
+    /// after it is never read, and the shell gets it as typed text (`11;rgb:0000/0000/0000`).
+    replies: Mutex<Vec<Reply>>,
 }
 
 impl Outbox {
@@ -126,12 +139,10 @@ impl EventListener for Listener {
             Event::ResetTitle => outbox.emit(EngineEvent::Title(String::new())),
             Event::Bell => outbox.emit(EngineEvent::Bell),
             Event::ClipboardStore(_, text) => outbox.emit(EngineEvent::ClipboardStore(text)),
-            Event::PtyWrite(text) => {
-                outbox.write(text.into_bytes());
-            }
-            // Needs the terminal's own color overrides: answered by the reader after the chunk.
+            Event::PtyWrite(text) => lock(&outbox.replies).push(Reply::Bytes(text.into_bytes())),
+            // Needs the terminal's own colour overrides: resolved when the replies are written.
             Event::ColorRequest(index, format) => {
-                lock(&outbox.color_requests).push((index, format))
+                lock(&outbox.replies).push(Reply::Color(index, format))
             }
             Event::TextAreaSizeRequest(format) => {
                 let size = *lock(&outbox.size);
@@ -141,7 +152,7 @@ impl EventListener for Listener {
                     cell_width: 0,
                     cell_height: 0,
                 };
-                outbox.write(format(window).into_bytes());
+                lock(&outbox.replies).push(Reply::Bytes(format(window).into_bytes()));
             }
             // Clipboard reads (OSC 52 paste) are refused: output must not read the pasteboard.
             Event::ClipboardLoad(..)
@@ -189,7 +200,7 @@ impl PtyTerminal {
             appearance: RwLock::new(options.appearance),
             size: Mutex::new(size),
             waker: Mutex::new(None),
-            color_requests: Mutex::new(Vec::new()),
+            replies: Mutex::new(Vec::new()),
         });
         let term = Term::new(config, &size, Listener(Arc::clone(&outbox)));
         (
@@ -687,7 +698,7 @@ impl ReaderState {
                 }
             }
             self.processor.advance(&mut *term, &chunk[start..]);
-            self.answer_color_requests(&term);
+            self.write_replies(&term);
         }
         for event in shell_events {
             self.outbox.emit(event);
@@ -696,9 +707,10 @@ impl ReaderState {
         self.outbox.wake();
     }
 
-    fn answer_color_requests(&self, term: &Term<Listener>) {
-        let requests = std::mem::take(&mut *lock(&self.outbox.color_requests));
-        if requests.is_empty() {
+    /// Writes the chunk's answers in the order their queries came, as one write.
+    fn write_replies(&self, term: &Term<Listener>) {
+        let replies = std::mem::take(&mut *lock(&self.outbox.replies));
+        if replies.is_empty() {
             return;
         }
         let appearance = self.outbox.appearance();
@@ -706,10 +718,17 @@ impl ReaderState {
             colors: term.colors(),
             appearance: &appearance,
         };
-        for (index, format) in requests {
-            let [r, g, b] = palette.index(index).to_rgb8();
-            self.outbox.write(format(Rgb { r, g, b }).into_bytes());
+        let mut out = Vec::new();
+        for reply in replies {
+            match reply {
+                Reply::Bytes(bytes) => out.extend(bytes),
+                Reply::Color(index, format) => {
+                    let [r, g, b] = palette.index(index).to_rgb8();
+                    out.extend(format(Rgb { r, g, b }).into_bytes());
+                }
+            }
         }
+        self.outbox.write(out);
     }
 
     /// Waits until the PTY is readable or `deadline` passes; true if readable.
@@ -733,5 +752,56 @@ impl ReaderState {
     #[cfg(not(unix))]
     fn wait_readable(&self, _deadline: Instant) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An engine without a shell whose answers to queries land in the returned receiver.
+    fn engine() -> (PtyTerminal, Receiver<Vec<u8>>) {
+        let (engine, _events) = PtyTerminal::new(PtyTerminalOptions::default());
+        let (tx, rx) = mpsc::channel();
+        *lock(&engine.outbox.input) = Some(tx);
+        (engine, rx)
+    }
+
+    fn answers(rx: &Receiver<Vec<u8>>) -> String {
+        String::from_utf8(rx.try_iter().flatten().collect()).expect("UTF-8 answers")
+    }
+
+    /// termenv (gh, glow, lazygit…) asks for the background with OSC 11, then sends a cursor
+    /// position query and reads up to its answer. The colour has to come first.
+    #[test]
+    fn a_colour_query_should_be_answered_before_the_query_after_it() {
+        let (engine, rx) = engine();
+        engine.feed(b"\x1b]11;?\x1b\\\x1b[6n");
+        let out = answers(&rx);
+        let colour = out.find("\x1b]11;rgb:").expect("a colour answer");
+        let cursor = out.find("\x1b[1;1R").expect("a cursor position answer");
+        assert!(colour < cursor, "answered out of order: {out:?}");
+    }
+
+    #[test]
+    fn device_attributes_after_a_foreground_query_should_come_second() {
+        let (engine, rx) = engine();
+        engine.feed(b"\x1b]10;?\x07\x1b[c");
+        let out = answers(&rx);
+        let colour = out.find("\x1b]10;rgb:").expect("a colour answer");
+        let attributes = out.find("\x1b[?").expect("a device attributes answer");
+        assert!(colour < attributes, "answered out of order: {out:?}");
+    }
+
+    #[test]
+    fn queries_split_across_chunks_should_still_be_answered_in_order() {
+        let (engine, rx) = engine();
+        engine.feed(b"\x1b[6n");
+        engine.feed(b"\x1b]11;?\x07");
+        let out = answers(&rx);
+        assert!(
+            out.find("\x1b[1;1R") < out.find("\x1b]11;rgb:"),
+            "answered out of order: {out:?}"
+        );
     }
 }
