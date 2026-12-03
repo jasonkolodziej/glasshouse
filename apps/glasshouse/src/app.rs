@@ -679,7 +679,7 @@ impl App {
         self.new_tab();
         let q = format!("'{}'", path.display());
         if let Some(session) = self.sessions.last_mut() {
-            session.title = title.to_owned();
+            session.set_title(title);
             // Show the script, ask, then run it with bash. Works from zsh, bash and fish prompts.
             session.send_text(&format!(
                 "clear; cat {q}; echo; printf 'Run these commands? [Return = run, Ctrl-C = cancel] '; \

@@ -695,7 +695,6 @@ impl ReaderState {
     }
 
     fn process(&mut self, chunk: &[u8]) {
-        let mut shell_events = Vec::new();
         {
             let mut term = lock(&self.term);
             let mut start = 0;
@@ -704,14 +703,13 @@ impl ReaderState {
                     self.processor.advance(&mut *term, &chunk[start..=i]);
                     start = i + 1;
                     let row = snapshot::absolute_row(&term, term.grid().cursor.point.line);
-                    shell_events.push(EngineEvent::Shell { event, row });
+                    // Sent now, not after the chunk: the emulator sends titles as it parses, and
+                    // a title must stay in order with the marks around it.
+                    self.outbox.emit(EngineEvent::Shell { event, row });
                 }
             }
             self.processor.advance(&mut *term, &chunk[start..]);
             self.write_replies(&term);
-        }
-        for event in shell_events {
-            self.outbox.emit(event);
         }
         self.outbox.emit(EngineEvent::OutputActivity);
         self.outbox.wake();
