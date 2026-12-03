@@ -25,11 +25,11 @@ Glasshouse uses Rune (`github.com/anomalyco/rune`) as a drawing library. It buil
 | 3 | **Background work is hand-rolled** with `std::thread` and `mpsc` in 3 app files, fed back through the `Waker` that `main.rs` passes to `setup`. | `apps/glasshouse/src/app.rs`, `session.rs`, `notify.rs` | Duplicates `rune::task::spawn` / `task::serve` and `rune::Latest<T>` (latest-wins queries on a bounded pool). Nothing cancels work. |
 | 4 | **No rune-kit at all.** The palette, settings, tabs, sidebar and overlays are built by hand from primitives. | `apps/glasshouse/src/ui/{mod,overlays,settings}.rs` (~3.1k lines in `ui/`, ~4.9k in the whole app) | No virtualization, inconsistent focus and ARIA roles, and more code to maintain. `rune-kit` has `Combobox` / `PopupList` (virtualized fuzzy lists), `Menu` / `context_menu`, `Dialog`, `Toast`, `TabStrip` (drag reorder, tear-out), `Sidebar`, `SplitView`, `Field` / `TextInput`. |
 | 5 | **Unused OS integrations:** no `App::menu`, `Tx::popup_menu`, `App::shortcuts`, `App::single_instance`, `on_drop_files`, `App::tray` or `rune::login_item`. | the whole app | No native menu bar or right-click menu. Dropping a file on the grid doesn't paste its path. A second launch opens a second process. |
-| 6 | **The agent's "login item" is only described.** The binary's doc comment says it is a login item, but nothing registers it. | `apps/glasshouse-agent/src/main.rs:1` | The agent never starts at login. `rune::login_item` (`dev` only) can register it on all three OSes. The keychain-entitlement conflict in `docs/Liquid Glass terminal for macOS.md` §"Agent vs. login item packaging" still applies on macOS. |
+| 6 | **The agent's "login item" is only described.** The binary's doc comment says it is a login item, but nothing registers it. | `apps/glasshouse-agent/src/main.rs:1` | The agent never starts at login. `rune::login_item` (`dev` only) does **not** fix this as is: it registers the running app itself (on macOS through `SMAppService.mainAppService`), so calling it from Glasshouse would register the terminal, not the separate agent binary. Registering a helper needs its own packaging (for example an `SMAppService.agent` launchd plist in the bundle) or a Rune change. The keychain-entitlement conflict in `docs/Liquid Glass terminal for macOS.md` §"Agent vs. login item packaging" still applies on macOS. |
 | 7 | **Secure Enclave key store is a stub.** Every call returns `SecureEnclaveUnavailable`. | `crates/ssh-agent-core/src/key_store.rs:86-113` | The headline security feature doesn't work. `rune::credentials` does **not** fix this: it stores keychain generic passwords, not Secure Enclave keys. Use the `security-framework` crate (SecKey with the Secure Enclave token), still in Rust with no Swift. |
 | 8 | **Unix-only code.** 48 `cfg`/`cfg!` sites naming `unix`, `windows` or `target_os` (counted with `grep -rnE 'cfg!?\(.*(unix\|windows\|target_os)'` over `apps` and `crates`). The agent uses Unix sockets. CI and packaging have no Windows. | `crates/shell-integration`, `crates/terminal-core`, `crates/ssh-agent-core`, `crates/glasshouse-security`, `.github/workflows/*`, `scripts/` | Rune and `portable-pty` (ConPTY) both support Windows, so the UI is not what blocks it. |
 | 9 | **No logging.** About 6 `eprintln!` calls and no `log` or `tracing`. | workspace | Field bugs (PTY, GPU, agent) can't be diagnosed. |
-| 10 | **No headless UI tests.** Only `--snap`. Rune now has `App::headless_runtime` (clicks, keys, layout and accessibility assertions inside `cargo test`), `--tree` and `--script`. | `apps/glasshouse` | UI regressions are caught only by eye. |
+| 10 | **Headless UI tests cover panes and tabs only.** `apps/glasshouse/src/main.rs` already drives a Rune `Runtime` (`scene_with`) through pane clicks, tab drag/reorder, splits, closing tabs, text selection and the right-click menu. Nothing covers the palette, settings, SSH sidebar or approval card, and there are no accessibility-tree assertions. | `apps/glasshouse/src/main.rs` tests | Regressions in the chrome that step 3 rewrites are caught only by eye. Rune also offers `App::headless_runtime`, `--tree` and `--script` to extend this. |
 | 11 | **Repo hygiene.** README lines 93+ and `.github/copilot-instructions.md` are leftover Agent Skills template text. `SAFARI.md` is an unrelated SvelteKit note. | repo root | Confusing for contributors and agents. |
 
 ## Plan
@@ -40,7 +40,7 @@ Most of steps 2–4 do **not** need the bump: the current pin already has `rune-
 ported twice against a changing API.
 
 Step 5 is what the reveille.dev client needs. If that client is the priority, the shortest path is
-1 → 4a (headless tests) → 3 → 5. Logging, hygiene, Windows and the Secure Enclave work don't block it.
+1 → 4a (extend the headless tests) → 3 → 5. Logging, hygiene, Windows and the Secure Enclave work don't block it.
 
 ### 1. Bump Rune to current `dev`
 - Move `rune` and every `[patch.crates-io]` entry to the same new rev together, as Rune's README
@@ -69,9 +69,12 @@ Step 5 is what the reveille.dev client needs. If that client is the priority, th
 - Add a native menu bar (`App::menu`), right-click menus on the grid and tabs
   (`Tx::popup_menu`), global shortcuts (`App::shortcuts`) and `App::single_instance`.
 - `on_drop_files` on the grid pastes shell-quoted paths, like Terminal.app.
-- **Blocked:** register the agent with `rune::login_item`, behind a setting that is off by default.
-  This waits on the macOS keychain-entitlement question in `docs/Liquid Glass terminal for macOS.md`
-  §"Agent vs. login item packaging"; it is not actionable until that is decided.
+- **Blocked:** start the agent at login, behind a setting that is off by default. Two blockers:
+  - the macOS keychain-entitlement question in `docs/Liquid Glass terminal for macOS.md`
+    §"Agent vs. login item packaging";
+  - helper registration and packaging: `rune::login_item` registers the main app, not a helper, so
+    the agent needs its own launchd plist / `SMAppService.agent` in the bundle (and equivalents on
+    Windows and Linux) or an upstream Rune API for helpers.
 
 ### 3. Adopt rune-kit around the grid
 Land the headless tests from step 4a first: this step rewrites most of the chrome, and those tests
@@ -82,7 +85,10 @@ The terminal grid stays custom: it is content. Move the chrome around it to rune
 - tabs → `TabStrip` (with drag reorder and tear-out)
 - SSH host sidebar → `Sidebar` + `SidebarRow`
 - settings → `Field` + `TextInput` / `Switch` / `Select`
-- approval card → `Dialog`
+- approval card → stays **non-modal**. It deliberately never takes focus (`ui/overlays.rs`) and
+  stays visible during the password fallback (`session.rs`), so the user can type into the terminal
+  while sudo waits. rune-kit's `Dialog` traps focus and makes the background inert, so it must not
+  be used here; restyle the card with `Kit` tokens instead.
 - notices → `Toast`
 
 Map `crates/design-system` tokens into a rune-kit `Kit` (`Kit::from_palette` or a full `Kit`), so
@@ -90,11 +96,12 @@ APCA contrast stays the source of truth.
 
 ### 4. Tests, logs, hygiene
 **4a — before step 3:**
-- Add `App::headless_runtime` tests for:
+- Extend the existing `Runtime` tests in `apps/glasshouse/src/main.rs` (or move them to
+  `App::headless_runtime`) to cover:
   - palette open, filter and run
   - tab split and close
   - settings round-trip
-  - approval card focus trap
+  - approval card: shown during sudo without taking focus; keys still reach the terminal
 
   Add accessibility-tree goldens through `--tree`.
 
@@ -126,8 +133,13 @@ Do this after steps 1–4.
 
 ### 7. Secure Enclave key store
 Implement `SecureEnclaveKeyStore` with `security-framework` (non-exportable P-256 keys with a
-user-presence access control) behind the existing trait. Keep `SoftwareKeyStore` as the fallback on
-other OSes.
+user-presence access control) behind the existing trait.
+
+`SoftwareKeyStore` stays test- and development-only. It keeps keys only in memory and never prompts,
+and `AgentServer::new` installs no approver, so as a production fallback it would lose keys on
+restart and let unrestricted keys sign without confirmation. Other OSes need their own backend —
+persistent storage plus an approver passed to `AgentServer::with_approver` — before the agent ships
+there.
 
 ## Out of scope
 - Replacing Rune: it already covers tray, menus, dialogs, notifications, credentials, login items,
