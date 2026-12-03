@@ -14,7 +14,7 @@ use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::Config;
 use alacritty_terminal::vte::ansi::{self, CursorShape, CursorStyle, Rgb};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
-use shell_integration::{LaunchPlan, OscScanner};
+use shell_integration::{LaunchPlan, OscScanner, ShellEvent};
 
 use crate::snapshot::{self, Palette, TerminalModes};
 use crate::{
@@ -309,6 +309,7 @@ impl PtyTerminal {
             processor: ansi::Processor::new(),
             scanner: OscScanner::new(),
             master_fd: None,
+            held_marks: Vec::new(),
         };
         state.process(bytes);
     }
@@ -421,6 +422,7 @@ impl PtyTerminal {
             processor: ansi::Processor::new(),
             scanner: OscScanner::new(),
             master_fd,
+            held_marks: Vec::new(),
         };
         thread::Builder::new()
             .name("glasshouse-pty-reader".into())
@@ -644,6 +646,9 @@ struct ReaderState {
     processor: ansi::Processor,
     scanner: OscScanner,
     master_fd: Option<i32>,
+    /// OSC 133 marks seen inside a synchronized update. The emulator holds the update's bytes
+    /// (and the titles in them) until it ends, so the marks wait too, to stay in order.
+    held_marks: Vec<ShellEvent>,
 }
 
 impl ReaderState {
@@ -688,6 +693,7 @@ impl ReaderState {
         {
             let mut term = lock(&self.term);
             self.processor.stop_sync(&mut *term);
+            Self::release_marks(&mut self.held_marks, &self.processor, &self.outbox, &term);
             self.write_replies(&term);
         }
         self.outbox.emit(EngineEvent::OutputActivity);
@@ -695,7 +701,6 @@ impl ReaderState {
     }
 
     fn process(&mut self, chunk: &[u8]) {
-        let mut shell_events = Vec::new();
         {
             let mut term = lock(&self.term);
             let mut start = 0;
@@ -703,18 +708,35 @@ impl ReaderState {
                 if let Some(event) = self.scanner.scan_byte(byte) {
                     self.processor.advance(&mut *term, &chunk[start..=i]);
                     start = i + 1;
-                    let row = snapshot::absolute_row(&term, term.grid().cursor.point.line);
-                    shell_events.push(EngineEvent::Shell { event, row });
+                    // Sent now, not after the chunk: the emulator sends titles as it parses, and
+                    // a title must stay in order with the marks around it.
+                    self.held_marks.push(event);
+                    Self::release_marks(&mut self.held_marks, &self.processor, &self.outbox, &term);
                 }
             }
             self.processor.advance(&mut *term, &chunk[start..]);
+            Self::release_marks(&mut self.held_marks, &self.processor, &self.outbox, &term);
             self.write_replies(&term);
-        }
-        for event in shell_events {
-            self.outbox.emit(event);
         }
         self.outbox.emit(EngineEvent::OutputActivity);
         self.outbox.wake();
+    }
+
+    /// Sends the held marks unless a synchronized update still holds the bytes around them.
+    /// A mark held through an update gets the cursor row at the update's end.
+    fn release_marks(
+        held: &mut Vec<ShellEvent>,
+        processor: &ansi::Processor,
+        outbox: &Outbox,
+        term: &Term<Listener>,
+    ) {
+        if held.is_empty() || processor.sync_timeout().sync_timeout().is_some() {
+            return;
+        }
+        let row = snapshot::absolute_row(term, term.grid().cursor.point.line);
+        for event in held.drain(..) {
+            outbox.emit(EngineEvent::Shell { event, row });
+        }
     }
 
     /// Writes the chunk's answers in the order their queries came, as one write.
@@ -814,6 +836,7 @@ mod tests {
             processor: ansi::Processor::new(),
             scanner: OscScanner::new(),
             master_fd: None,
+            held_marks: Vec::new(),
         };
         reader.process(b"\x1b[?2026h\x1b]11;?\x07\x1b[6n");
         assert_eq!(answers(&rx), "", "held back until the update ends");
@@ -822,6 +845,67 @@ mod tests {
         let colour = out.find("\x1b]11;rgb:").expect("a colour answer");
         let cursor = out.find("\x1b[1;1R").expect("a cursor position answer");
         assert!(colour < cursor, "answered out of order: {out:?}");
+    }
+
+    fn reader(engine: &PtyTerminal) -> ReaderState {
+        ReaderState {
+            term: Arc::clone(&engine.term),
+            outbox: Arc::clone(&engine.outbox),
+            processor: ansi::Processor::new(),
+            scanner: OscScanner::new(),
+            master_fd: None,
+            held_marks: Vec::new(),
+        }
+    }
+
+    /// Titles and OSC 133 marks, in the order they were sent.
+    fn titles_and_marks(rx: &Receiver<EngineEvent>) -> Vec<String> {
+        rx.try_iter()
+            .filter_map(|e| match e {
+                EngineEvent::Title(t) => Some(format!("title {t}")),
+                EngineEvent::Shell { event, .. } => Some(format!("{event:?}")),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_title_should_come_before_the_mark_after_it_in_the_same_chunk() {
+        let (engine, rx) = PtyTerminal::new(PtyTerminalOptions::default());
+        engine.feed(b"\x1b]133;C\x07\x1b]0;vim\x07\x1b]133;D;0\x07");
+        let events = titles_and_marks(&rx);
+        assert_eq!(events[0], "OutputStart");
+        assert_eq!(events[1], "title vim");
+        assert!(events[2].starts_with("CommandFinished"), "{events:?}");
+    }
+
+    /// A title inside a synchronized update reaches the engine when the update ends; a mark
+    /// after it waits for the same moment.
+    #[test]
+    fn a_mark_after_a_title_in_a_synchronized_update_should_wait_for_its_end() {
+        let (engine, rx) = PtyTerminal::new(PtyTerminalOptions::default());
+        let mut reader = reader(&engine);
+        reader.process(b"\x1b[?2026h\x1b]0;claude\x07\x1b]133;D;0\x07");
+        assert_eq!(
+            titles_and_marks(&rx),
+            Vec::<String>::new(),
+            "held until the update ends"
+        );
+        reader.process(b"\x1b[?2026l");
+        let events = titles_and_marks(&rx);
+        assert_eq!(events[0], "title claude");
+        assert!(events[1].starts_with("CommandFinished"), "{events:?}");
+    }
+
+    #[test]
+    fn a_mark_in_a_timed_out_synchronized_update_should_follow_its_title() {
+        let (engine, rx) = PtyTerminal::new(PtyTerminalOptions::default());
+        let mut reader = reader(&engine);
+        reader.process(b"\x1b[?2026h\x1b]0;claude\x07\x1b]133;D;0\x07");
+        reader.end_sync();
+        let events = titles_and_marks(&rx);
+        assert_eq!(events[0], "title claude");
+        assert!(events[1].starts_with("CommandFinished"), "{events:?}");
     }
 
     #[test]

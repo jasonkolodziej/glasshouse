@@ -70,6 +70,11 @@ pub struct Session {
     engine: PtyTerminal,
     events: Receiver<EngineEvent>,
     pub title: String,
+    /// The title the tab goes back to when a command ends: the tab's own name, or the last
+    /// title the shell set at its prompt. A title a command sets lasts only while it runs.
+    shell_title: String,
+    /// Between OSC 133;C and 133;D: a command, not the shell, owns the foreground.
+    command_running: bool,
     /// The program the tab runs, as the status line names it: `zsh`, `bash`, `fish` or `ssh`.
     pub shell: String,
     pub cwd: Option<String>,
@@ -153,6 +158,8 @@ impl Session {
             engine,
             events,
             title: title.to_owned(),
+            shell_title: title.to_owned(),
+            command_running: false,
             shell: program_name(&plan.executable),
             cwd: None,
             exited: start_error.is_some(),
@@ -191,6 +198,8 @@ impl Session {
             engine,
             events,
             title: title.to_owned(),
+            shell_title: title.to_owned(),
+            command_running: false,
             // Demo tabs show what a Mac runs by default.
             shell: "zsh".to_owned(),
             cwd: None,
@@ -242,6 +251,9 @@ impl Session {
                     // An empty title (a reset, or a theme re-apply) keeps the tab's name.
                     let title = sanitize_title(&t);
                     if !title.trim().is_empty() {
+                        if !self.command_running {
+                            self.shell_title.clone_from(&title);
+                        }
                         self.title = title;
                     }
                 }
@@ -265,10 +277,24 @@ impl Session {
         (changed, notes)
     }
 
+    /// Names the tab, and keeps the name after commands end.
+    pub fn set_title(&mut self, title: &str) {
+        title.clone_into(&mut self.title);
+        title.clone_into(&mut self.shell_title);
+    }
+
     fn handle_shell(&mut self, event: &ShellEvent, row: usize, notes: &mut Vec<SessionNote>) {
         match event {
             ShellEvent::InputStart => self.input_start_row = Some(row),
+            ShellEvent::CommandFinished { .. } => {
+                // A title the command set (`claude`, `vim`) doesn't outlive it.
+                if self.command_running {
+                    self.title.clone_from(&self.shell_title);
+                }
+                self.command_running = false;
+            }
             ShellEvent::OutputStart => {
+                self.command_running = true;
                 if let Some(start) = self.input_start_row {
                     // Command text between B and C — display data only, never used for trust.
                     // C arrives after the newline, so the command is the rows from B up to, not including, C.
@@ -516,6 +542,39 @@ mod tests {
         assert_eq!(program_name("/bin/zsh"), "zsh");
         assert_eq!(program_name("/usr/bin/ssh"), "ssh");
         assert_eq!(program_name("-fish"), "fish");
+    }
+
+    const ESC: char = '\u{1B}';
+
+    fn demo(transcript: &str) -> Session {
+        let size = GridSize { rows: 24, cols: 80 };
+        Session::demo(1, "Shell", TerminalAppearance::default(), size, transcript)
+    }
+
+    #[test]
+    fn title_set_by_a_command_should_end_with_it() {
+        let session = demo(&format!(
+            "{ESC}]133;A\x07$ {ESC}]133;B\x07claude\n{ESC}]133;C\x07\
+             {ESC}]0;Claude Code\x07bye\n{ESC}]133;D;0\x07{ESC}]133;A\x07$ "
+        ));
+        assert_eq!(session.title, "Shell");
+    }
+
+    #[test]
+    fn title_set_by_a_command_should_show_while_it_runs() {
+        let session = demo(&format!(
+            "{ESC}]133;A\x07$ {ESC}]133;B\x07claude\n{ESC}]133;C\x07{ESC}]0;Claude Code\x07"
+        ));
+        assert_eq!(session.title, "Claude Code");
+    }
+
+    #[test]
+    fn title_set_by_the_shell_at_its_prompt_should_stay() {
+        let session = demo(&format!(
+            "{ESC}]0;~/src\x07{ESC}]133;A\x07$ {ESC}]133;B\x07vim\n{ESC}]133;C\x07\
+             {ESC}]0;vim\x07{ESC}]133;D;0\x07{ESC}]133;A\x07$ "
+        ));
+        assert_eq!(session.title, "~/src");
     }
 
     #[test]

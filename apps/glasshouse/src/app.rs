@@ -3,7 +3,7 @@
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
-use glasshouse_security::{SecureKeyboardEntry, TouchIDSudo, TouchIDSudoStatus};
+use glasshouse_security::{ProcessSnapshot, SecureKeyboardEntry, TouchIDSudo, TouchIDSudoStatus};
 use std::collections::HashMap;
 
 use rune::{Drag, KeyEvent, LiveRegion, Phase, TextEdit, Tx, Waker, WheelEvent};
@@ -677,14 +677,10 @@ impl App {
             )
         })?;
         self.new_tab();
-        let q = format!("'{}'", path.display());
+        let command = visible_script_command(&path.to_string_lossy());
         if let Some(session) = self.sessions.last_mut() {
-            session.title = title.to_owned();
-            // Show the script, ask, then run it with bash. Works from zsh, bash and fish prompts.
-            session.send_text(&format!(
-                "clear; cat {q}; echo; printf 'Run these commands? [Return = run, Ctrl-C = cancel] '; \
-                 read _ && /bin/bash {q}; rm -f {q}\n"
-            ));
+            session.set_title(title);
+            session.send_text(&command);
         }
         self.settings = None;
         Ok(())
@@ -1379,8 +1375,36 @@ pub fn neighbour_after_close(remaining: &[u64], removed: usize) -> Option<u64> {
     remaining.get(removed.min(remaining.len() - 1)).copied()
 }
 
+/// The line typed into a new tab to show the script at `path`, ask, then run it with bash.
+/// Works from zsh, bash and fish prompts. The path comes from the temp directory, which the
+/// environment chooses (`TMPDIR`), so it is quoted: a quote or `;` in it stays part of the path.
+fn visible_script_command(path: &str) -> String {
+    let q = ProcessSnapshot::shell_quote(path);
+    format!(
+        "clear; cat {q}; echo; printf 'Run these commands? [Return = run, Ctrl-C = cancel] '; \
+         read _ && /bin/bash {q}; rm -f {q}\n"
+    )
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn visible_script_command_should_quote_a_hostile_temp_path() {
+        let command = super::visible_script_command("/tmp/x'; touch pwned; '/g.sh");
+        assert!(
+            command.contains("cat '/tmp/x'\\''; touch pwned; '\\''/g.sh';"),
+            "{command}"
+        );
+        assert!(
+            command.contains("/bin/bash '/tmp/x'\\''; touch pwned; '\\''/g.sh';"),
+            "{command}"
+        );
+        assert!(
+            command.ends_with("rm -f '/tmp/x'\\''; touch pwned; '\\''/g.sh'\n"),
+            "{command}"
+        );
+    }
+
     use super::*;
 
     #[test]
