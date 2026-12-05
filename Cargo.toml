@@ -21,8 +21,9 @@ ssh-config = { path = "crates/ssh-config" }
 terminal-theme = { path = "crates/terminal-theme" }
 
 # Rune from the jasonkolodziej/rune fork, branch `macos-tray`: upstream anomalyco/rune at 428e23be
-# plus one commit that adds a macOS menu-bar backend to Rune's tray (`crates/rune/src/tray/macos.rs`).
-rune = { git = "https://github.com/jasonkolodziej/rune", rev = "123676634aae210417165a4d81eecd02ee4706fa" }
+# plus two commits: a macOS menu-bar backend for Rune's tray (`crates/rune/src/tray/macos.rs`) and
+# `WindowHandle::on_minimize_button` (macOS: the minimize button can hide the window instead).
+rune = { git = "https://github.com/jasonkolodziej/rune", rev = "d9ab3302bb6ebdcc18ed1fecc12d668604dee700" }
 alacritty_terminal = "0.26"
 anyhow = "1"
 base64 = "0.22"
@@ -52,7 +53,7 @@ dbg_macro = "warn"
 # Rune's own patches (see Rune's README, "Depending on Rune"): a dependency's [patch] does not
 # reach this workspace, so these must track the same rev as the rune dependency above.
 [patch.crates-io]
-winit = { git = "https://github.com/jasonkolodziej/rune", rev = "123676634aae210417165a4d81eecd02ee4706fa" }
-parley_engine = { git = "https://github.com/jasonkolodziej/rune", rev = "123676634aae210417165a4d81eecd02ee4706fa" }
-wgpu-hal = { git = "https://github.com/jasonkolodziej/rune", rev = "123676634aae210417165a4d81eecd02ee4706fa" }
-accesskit_windows = { git = "https://github.com/jasonkolodziej/rune", rev = "123676634aae210417165a4d81eecd02ee4706fa" }
+winit = { git = "https://github.com/jasonkolodziej/rune", rev = "d9ab3302bb6ebdcc18ed1fecc12d668604dee700" }
+parley_engine = { git = "https://github.com/jasonkolodziej/rune", rev = "d9ab3302bb6ebdcc18ed1fecc12d668604dee700" }
+wgpu-hal = { git = "https://github.com/jasonkolodziej/rune", rev = "d9ab3302bb6ebdcc18ed1fecc12d668604dee700" }
+accesskit_windows = { git = "https://github.com/jasonkolodziej/rune", rev = "d9ab3302bb6ebdcc18ed1fecc12d668604dee700" }
